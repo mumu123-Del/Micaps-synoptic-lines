@@ -276,51 +276,155 @@ export function marchingSquares(field: Float32Array, level: number): Segment[] {
   return segs;
 }
 
-export function segmentsLengthKm(segs: Segment[]): number {
+// ---------- 球面距离与折线长度 ----------
+function haversineKm(lon1: number, lat1: number, lon2: number, lat2: number): number {
+  const R = 6371.0088;
+  const p1 = (lat1 * Math.PI) / 180, p2 = (lat2 * Math.PI) / 180;
+  const dp = p2 - p1, dl = ((lon2 - lon1) * Math.PI) / 180;
+  const a = Math.sin(dp / 2) ** 2 + Math.cos(p1) * Math.cos(p2) * Math.sin(dl / 2) ** 2;
+  return 2 * R * Math.asin(Math.min(1, Math.sqrt(a)));
+}
+
+export function chainLengthKm(pts: [number, number][]): number {
   let L = 0;
-  for (const s of segs) {
-    const dx = (s.lon2 - s.lon1) * 111 * Math.cos(((s.lat1 + s.lat2) / 2) * Math.PI / 180);
-    const dy = (s.lat2 - s.lat1) * 111;
-    L += Math.hypot(dx, dy);
-  }
+  for (let i = 1; i < pts.length; i++) L += haversineKm(pts[i - 1][0], pts[i - 1][1], pts[i][0], pts[i][1]);
   return L;
 }
 
-export function meanIntensity(field: Float32Array, segs: Segment[]): number {
-  if (!segs.length) return 0;
-  let s = 0;
-  for (const sg of segs) {
-    const i = Math.round(sg.x1), j = Math.round(sg.y1);
-    if (i >= 0 && i < NX && j >= 0 && j < NY) s += field[idx(i, j)];
-  }
-  return s / segs.length;
+// ---------- 线段拼接：把零散等值线段连成连续折线 ----------
+export interface Chain {
+  pts: [number, number][]; // [lon, lat]；闭合折线首尾点相同
+  closed: boolean;
+  lengthKm: number;
 }
 
-// ---------- 中国轮廓（简化多边形，lon/lat） ----------
-export const CHINA_OUTLINE: [number, number][] = [
-  [73.5, 39.5], [75, 42], [78, 44], [80, 45.5], [82, 46], [85, 47.5], [87, 49], [90, 49.5],
-  [92, 49], [95, 49.5], [98, 50], [100, 50.5], [103, 49.5], [106, 49.5], [109, 50], [112, 50],
-  [115, 50.5], [118, 50], [121, 50.5], [124, 50], [126.5, 50], [128, 49], [130, 48], [132, 46.5],
-  [133, 44], [131, 42.5], [130, 42], [128, 41], [126.5, 40.5], [124.5, 40], [122.5, 39], [121, 38.5],
-  [120, 37.5], [122, 37.5], [122.5, 36], [120.5, 35], [119.5, 34.5], [120.5, 33], [121.5, 31.5],
-  [121.5, 30], [120, 28.5], [118.5, 25], [117, 23.5], [114, 22.5], [110, 20.5], [108.5, 18.5],
-  [108, 16], [107, 15.5], [106.5, 20], [105, 21.5], [103, 22], [100, 22.5], [98, 22], [97.5, 24],
-  [97, 26], [95, 28], [92, 27.5], [90, 28], [88, 28.5], [85, 28], [82, 28.5], [80, 30], [78, 32],
-  [76, 34], [74, 36], [73.5, 37.5], [73.5, 39.5],
-];
+const nodeKey = (x: number, y: number) => `${Math.round(x * 1e4)}:${Math.round(y * 1e4)}`;
 
-export const TAIWAN: [number, number][] = [
-  [120, 25.3], [121.9, 25.3], [121.9, 22.6], [120.1, 22.6], [120, 25.3],
-];
-export const HAINAN: [number, number][] = [
-  [108.8, 20.1], [110.6, 20.1], [110.9, 19.2], [109, 18.2], [108.7, 19], [108.8, 20.1],
-];
+export function chainSegments(segs: Segment[]): Chain[] {
+  const adj = new Map<string, number[]>();
+  segs.forEach((s, i) => {
+    for (const k of [nodeKey(s.x1, s.y1), nodeKey(s.x2, s.y2)]) {
+      const list = adj.get(k);
+      if (list) list.push(i); else adj.set(k, [i]);
+    }
+  });
+  const remaining = new Set<number>();
+  for (let i = 0; i < segs.length; i++) remaining.add(i);
+  const chains: Chain[] = [];
+
+  while (remaining.size) {
+    const first = remaining.values().next().value as number;
+    remaining.delete(first);
+    const s0 = segs[first];
+    const pts: [number, number][] = [[s0.x1, s0.y1], [s0.x2, s0.y2]];
+
+    // 从两端不断接上共用端点的线段
+    let grew = true;
+    while (grew) {
+      grew = false;
+      for (const atTail of [true, false]) {
+        const tipX = atTail ? pts[pts.length - 1][0] : pts[0][0];
+        const tipY = atTail ? pts[pts.length - 1][1] : pts[0][1];
+        const cand = adj.get(nodeKey(tipX, tipY));
+        if (!cand) continue;
+        for (const si of cand) {
+          if (!remaining.has(si)) continue;
+          remaining.delete(si);
+          const s = segs[si];
+          const sharesFirst = nodeKey(s.x1, s.y1) === nodeKey(tipX, tipY);
+          const next: [number, number] = sharesFirst ? [s.x2, s.y2] : [s.x1, s.y1];
+          if (atTail) pts.push(next); else pts.unshift(next);
+          grew = true;
+          break;
+        }
+        if (grew) break;
+      }
+    }
+
+    const closed = pts.length > 2 && nodeKey(pts[0][0], pts[0][1]) === nodeKey(pts[pts.length - 1][0], pts[pts.length - 1][1]);
+    const geo = pts.map(([x, y]) => [lonAt(x), latAt(y)] as [number, number]);
+    chains.push({ pts: geo, closed, lengthKm: chainLengthKm(geo) });
+  }
+  return chains;
+}
+
+// ---------- 双线性插值采样 ----------
+export function sampleField(field: Float32Array, lon: number, lat: number): number {
+  const fi = Math.min(NX - 1, Math.max(0, (lon - LON_MIN) / DX_DEG));
+  const fj = Math.min(NY - 1, Math.max(0, (lat - LAT_MIN) / DY_DEG));
+  const i0 = Math.min(NX - 2, Math.floor(fi));
+  const j0 = Math.min(NY - 2, Math.floor(fj));
+  const tx = fi - i0, ty = fj - j0;
+  const a = field[idx(i0, j0)], b = field[idx(i0 + 1, j0)];
+  const c = field[idx(i0, j0 + 1)], d = field[idx(i0 + 1, j0 + 1)];
+  return a * (1 - tx) * (1 - ty) + b * tx * (1 - ty) + c * (1 - tx) * ty + d * tx * ty;
+}
 
 export type LineType = "trough" | "shear" | "conv" | "front";
 
-export const LINE_META: Record<LineType, { name: string; en: string; color: string; desc: string; unit: string }> = {
-  trough: { name: "槽线", en: "Trough", color: "#2563eb", desc: "高度场曲率 + 气旋涡度", unit: "指数" },
-  shear: { name: "切变线", en: "Shear Line", color: "#9333ea", desc: "气旋涡度极大带", unit: "10⁻⁵/s" },
-  conv: { name: "辐合线", en: "Convergence", color: "#059669", desc: "负散度极大带", unit: "10⁻⁵/s" },
-  front: { name: "锋线", en: "Front", color: "#dc2626", desc: "锋生函数 + 温度梯度", unit: "指数" },
+export const LINE_META: Record<LineType, { name: string; en: string; color: string; desc: string; formula: string }> = {
+  trough: { name: "槽线", en: "Trough", color: "#2563eb", desc: "高度场曲率 + 气旋涡度", formula: "I = 0.62·norm(∇²H) + 0.38·norm(ζ)" },
+  shear: { name: "切变线", en: "Shear Line", color: "#9333ea", desc: "气旋涡度极大带", formula: "I = norm(ζ)，ζ = ∂v/∂x − ∂u/∂y" },
+  conv: { name: "辐合线", en: "Convergence Line", color: "#059669", desc: "负散度极大带", formula: "I = norm(−D)，D = ∂u/∂x + ∂v/∂y" },
+  front: { name: "锋线", en: "Front", color: "#dc2626", desc: "锋生函数 + 温度梯度", formula: "I = 0.55·norm(|∇T|·|def|) + 0.45·norm(|∇T|)" },
 };
+
+// ---------- 识别结果 ----------
+export type IndexField = "troughIdx" | "shearIdx" | "convIdx" | "frontIdx";
+
+export const LINE_INDEX_FIELD: Record<LineType, IndexField> = {
+  trough: "troughIdx",
+  shear: "shearIdx",
+  conv: "convIdx",
+  front: "frontIdx",
+};
+
+/** 短于该长度的碎片不计入“线”，避免离散小环干扰统计 */
+export const MIN_CHAIN_KM = 120;
+
+export interface Detection {
+  chains: Chain[]; // 按长度降序，仅保留 ≥ MIN_CHAIN_KM 的折线
+  segCount: number; // 原始等值线段数
+  lenKm: number; // 折线总长
+  mean: number; // 沿线的指数均值（按弧长加权）
+  peak: number; // 沿线的指数峰值
+}
+
+/** 识别主入口：指数场 → 等值线 → 折线 → 统计 */
+export function detectLines(fields: Fields, thresholds: Record<LineType, number>): Record<LineType, Detection> {
+  const out = {} as Record<LineType, Detection>;
+  for (const lt of Object.keys(LINE_INDEX_FIELD) as LineType[]) {
+    const field = fields[LINE_INDEX_FIELD[lt]] as Float32Array;
+    const segs = marchingSquares(field, thresholds[lt]);
+    const chains = chainSegments(segs)
+      .filter((c) => c.lengthKm >= MIN_CHAIN_KM)
+      .sort((a, b) => b.lengthKm - a.lengthKm);
+    let lenKm = 0, wsum = 0, peak = 0;
+    for (const c of chains) {
+      lenKm += c.lengthKm;
+      for (let i = 1; i < c.pts.length; i++) {
+        const [lo1, la1] = c.pts[i - 1];
+        const [lo2, la2] = c.pts[i];
+        const w = haversineKm(lo1, la1, lo2, la2);
+        const vm = sampleField(field, (lo1 + lo2) / 2, (la1 + la2) / 2);
+        wsum += vm * w;
+        peak = Math.max(peak, vm, sampleField(field, lo1, la1), sampleField(field, lo2, la2));
+      }
+    }
+    out[lt] = { chains, segCount: segs.length, lenKm, mean: lenKm > 0 ? wsum / lenKm : 0, peak };
+  }
+  return out;
+}
+
+/** 取 1/2/2.5/5×10^n 形式的“整齐”等值线间隔 */
+export function niceLevels(min: number, max: number, target = 8): number[] {
+  if (!(max > min)) return [];
+  const raw = (max - min) / Math.max(1, target);
+  const mag = 10 ** Math.floor(Math.log10(raw));
+  const n = raw / mag;
+  const step = (n <= 1 ? 1 : n <= 2 ? 2 : n <= 2.5 ? 2.5 : n <= 5 ? 5 : 10) * mag;
+  const first = Math.ceil(min / step) * step;
+  const levels: number[] = [];
+  for (let v = first; v <= max + step * 1e-9; v += step) levels.push(Number(v.toFixed(6)));
+  return levels;
+}
