@@ -1,96 +1,140 @@
-# Micaps-synoptic-lines
+# 天气系统线客观分析
 
-**天气系统线客观分析工作台** —— 自动识别并绘制 **槽线 / 切变线 / 辐合线 / 锋线**。
+根据物理特征和规则，从格点资料自动识别并绘制**槽线、切变线、辐合线、锋线**（冷锋、暖锋、准静止锋、锢囚锋），另可识别脊线和急流轴。为 [Micaps-system](https://github.com/mumu123-Del/Micaps-system) 编写，也可单独运行。
 
-React + Vite + Tailwind CSS 单页工作台，纯前端运行；构建产物是单个 `dist/index.html`（约 260 kB，gzip 约 82 kB），可直接打开或部署到任意静态站点。
+![2024年7月1日08时综合图：梅雨锋自长江中下游伸向日本](docs/images/composite.jpg)
 
-> ⚠️ **数据口径**：当前内置的是**合成资料演示场**，用于演示与自检算法流程，**不代表真实天气**。接入 MICAPS 实测格点场的方法见下文。
+- 每条线都列出判据的实测值和参考值，可以核对为什么画在这里。
+- 锋线、槽线和切变线给出与预报员画法吻合的概率，由中央气象台、日本气象厅和美国 WPC 的人工分析率定。
+- 算法是零依赖的 TypeScript 纯函数，浏览器、Node 和接口共用一份代码。
+- 资料来自 GFS 0.5°（2021 年至今，自动下载），也可打开 MICAPS 第 4、11 类文件。
+- 结果可拖动、改类型、删除，存入 PostgreSQL，导出为 MICAPS 第 14 类、GeoJSON 或 PNG。
 
-## 功能
+算法、检验结果和局限见 [docs/ALGORITHM.md](docs/ALGORITHM.md)。**使用前请先看“已知局限”**：以中央气象台的人工分析为准，700、850 hPa 的槽线和切变线能找到一半左右，地面锋线能找到 44%，画出的线也有相当一部分对不上。结果是初稿，需要预报员核对。
 
-- **四类天气系统线客观识别**：由物理量诊断指数场 + 行进平方（Marching Squares）等值线提取自动绘制，无需人工勾画。
-- **折线级结果**：等值线段自动拼接为连续折线（闭合环单独成线），按球面弧长统计线数、总长、均长、沿线指数均值与峰值；短于 120 km 的碎片不计入统计。
-- **多层次**：地面、850 hPa、700 hPa、500 hPa 可切换。
-- **时间演变**：T+0 ~ T+24 h 逐小时拖动或自动播放，可观察槽线、锋线东移过程。
-- **阈值档位与微调**：保守 / 标准 / 灵敏三档预设，四类线各自还有独立开关与阈值滑块（0.40–0.90，手动调整后档位显示为“已微调”）。
-- **底图叠加**：高度场 / 温度场等值线（带数值标注、层级自适应）、风羽（5 kt 短羽 / 10 kt 长羽 / 50 kt 旗）、经纬网格；区域 70–140°E / 15–55°N，140×80 格点（0.5° 分辨率）。
-- **交互探查**：悬停显示经纬度、高度、温度、涡度、散度；**点击识别线**（画布或图例/统计卡）高亮该线型，并显示被选中折线的排名与长度。
-- **导出**：识别线导出 GeoJSON（含线型、排名、长度、闭合标志、阈值与时效等属性），底图导出 PNG。
+## 运行
 
-## 算法
-
-| 线型 | 客观识别指数 | 说明 |
-| --- | --- | --- |
-| 槽线 | `I = 0.62·norm(∇²H) + 0.38·norm(ζ)` | 高度场拉普拉斯曲率（槽区为正）+ 气旋性涡度 |
-| 切变线 | `I = norm(ζ)` | 气旋涡度极大带，ζ = ∂v/∂x − ∂u/∂y |
-| 辐合线 | `I = norm(−D)` | 负散度极大带，D = ∂u/∂x + ∂v/∂y |
-| 锋线 | `I = 0.55·norm(|∇T|·|def|) + 0.45·norm(|∇T|)` | 锋生函数（温度梯度 × 变形场）+ 温度梯度 |
-
-所有指数归一化到 0–1。流程：
-
-1. 格点场（h / u / v / t / rh）→ 差分求涡度、散度、温度梯度、变形场、锋生函数与高度场曲率；
-2. 组成四类指数场 → 对指定阈值用 **Marching Squares** 提取等值线段；
-3. `chainSegments` 按共用端点把线段拼成连续折线（O(n)，闭合环识别）；
-4. `detectLines` 过滤碎片并按球面弧长统计长度、沿线均值（弧长加权、双线性采样）与峰值。
-
-底图等值线同样走“提取 → 拼接 → 过滤 → 按长度排序"链路，层级间隔由 `niceLevels` 取 1/2/2.5/5×10ⁿ 的整齐值。
-
-## 接入实测资料
-
-把 MICAPS 格点场整理成 `src/lib/meteo.ts` 中 `Fields` 的同名字段即可，指数计算、等值线提取、绘图、统计与导出链路均无需改动：
-
-- 输入：`h`（位势高度 gpm）、`u` / `v`（m/s）、`t`（℃）、`rh`（%）；
-- 派生：`vort`、`div`、`tgrad`、`fronto`、`curv` 以及四个指数场；也可直接替换 `generateFields()`，返回同样形状的 `Fields`；
-- 网格常量 `LON_MIN/LON_MAX/LAT_MIN/LAT_MAX/NX/NY` 与 `Fields` 的网格保持一致即可（当前 70–140°E / 15–55°N，140×80）。
-
-## 本地运行
+需要 Node.js 22 以上和 PostgreSQL 16，并能访问 `noaa-gfs-bdp-pds.s3.amazonaws.com`（备用 `nomads.ncep.noaa.gov`，仅近 10 天）。
 
 ```bash
-npm install
-npm run dev       # 开发服务器
-npm run build     # 生产构建 → dist/index.html（单文件）
-npm run preview   # 预览构建产物
-npx tsc --noEmit  # 类型检查
+npm ci
+cp .env.example .env          # 填写数据库连接
+npx drizzle-kit push --dialect postgresql --schema ./src/db/schema.ts --url "postgresql://用户:密码@127.0.0.1:5432/数据库"
+npm run build
+npm start                     # http://localhost:3000
 ```
 
-重新生成底图数据（可选，`src/lib/land.ts` 已随仓库提交）：
+没有登录和权限控制，只适合本机或内网使用。
+
+## 装进 Micaps-system
+
+Micaps-system 的“客观分析锋面与槽线”图层在实时模式下原本没有内容。下面的命令会补上它：
 
 ```bash
-node scripts/prepare-land.mjs
+node integration/install.mjs ../Micaps-system
+cd ../Micaps-system
+npm run build && npm start -- -H 127.0.0.1
 ```
 
-## 目录结构
+脚本改 3 个文件（共 15 行），新增一个接口 `/api/live/lines` 和一个取数 hook，并复制算法源码。它不会提交或推送，改动可用 `git diff` 查看。已经装过旧版的，重新运行同一条命令即可更新。补丁在提交 `0710193` 和 `a1918d2` 上验证过。
 
-```
-src/
-  App.tsx                 工作台界面与交互（层次、阈值档位、时间轴、图例、导出、统计）
-  components/MapView.tsx  Canvas 双画布出图：底图（陆地/等值线/风羽/识别线/标注）与交互层（十字线）
-  lib/meteo.ts            客观分析核心算法库（场生成、指数、Marching Squares、折线拼接、检测、等值线层级）
-  lib/land.ts             底图陆地多边形（自动生成，见 scripts/prepare-land.mjs）
-  index.css               Tailwind 入口
-scripts/
-  prepare-land.mjs        Natural Earth 陆地数据 → 裁剪 / 抽稀 → src/lib/land.ts
-  out/                    本地截图与临时输出（已在 .gitignore 中忽略）
-index.html                页面入口
+如果 `npm run build` 报 `navier-stokes/…` 找不到 `three` 或 `katex`：这是 Micaps-system 主分支自 `a1918d2` 起的问题，与补丁无关。该目录有自己的 `package.json`，把它加进根目录 `tsconfig.json` 的 `exclude` 即可：
+
+```json
+"exclude": ["node_modules", "navier-stokes"]
 ```
 
-## 数据与素材来源
+![Micaps-system 实时地面图上叠加的锋线](docs/images/micaps-system.jpg)
 
-- 海岸线底图：[Natural Earth](https://www.naturalearthdata.com/) 1:110m land（public domain），经 `scripts/prepare-land.mjs` 裁剪到 70–140°E / 15–55°N 并抽稀后内嵌。
-- 气象场：项目内合成（槽脊波列 + 东北低压 + 西南低压涡 + 冷/暖锋 tanh 过渡 + 地转风与辐合分量，随时间东移），**非实测资料**。
+说明：
 
-## 仓库
+- Micaps-system 自带的实时网格是 4°×6°，分辨不出锋区，所以接口另取 GFS 0.5° 分析，只在主窗选择 GFS 时绘制。GFS 每 3 小时一个时次，取与当前图最近的，相差不超过 1 小时。
+- 请用生产构建查看。`npm run dev` 下原仓库的分析画布是空白的，与此补丁无关。
+- Micaps-system 没有辐合线类型，以切变线加“辐合线”标签表示。
 
-- 远程：<https://github.com/mumu123-Del/Micaps-synoptic-lines>（私有），主分支 `main`。
-- `Micaps-system` 仓库未做任何改动。
-- **不要把 GitHub PAT 等凭据写入代码、脚本、README 或提交历史**；推送使用临时凭据，用完请到 GitHub Settings 撤销。
+## 接口
 
 ```bash
-git push -u origin main
+# 最近时次，东亚，全部层次
+curl "http://localhost:3000/api/lines"
+
+# 指定时次和层次，输出 Micaps-system 的标注格式
+curl "http://localhost:3000/api/lines?cycle=2024070100&level=850&format=annotations"
+
+# 直接出图
+curl "http://localhost:3000/api/lines?cycle=2024070100&level=surface&format=svg" -o chart.svg
 ```
 
-如需避免令牌出现在命令行历史中，可用 `GIT_ASKPASS` 读取环境变量：
+| 参数 | 取值 |
+| --- | --- |
+| `cycle` | 起报时间 `YYYYMMDDHH`（世界时），缺省为最近完整时次 |
+| `hour` | 预报时效，0–240，间隔 3 |
+| `region` | `east-asia`、`north-america`、`europe` |
+| `level` | `500`、`700`、`850`、`925`、`surface`，逗号分隔 |
+| `kinds` | `trough`、`ridge`、`shear-line`、`convergence-line`、`cold-front`、`warm-front`、`stationary-front`、`occluded-front`、`jet` |
+| `minConfidence` | 可信度下限，默认 0（线已经过取舍） |
+| `format` | `json`、`annotations`、`geojson`、`diamond14`、`diamond14-standard`、`svg` |
+
+`POST /api/lines` 接受自备格点场，缺测用 `null`：
+
+```json
+{
+  "lats": [20, 20.5, "…"], "lons": [100, 100.5, "…"],
+  "levels": { "850": { "z": ["gpm"], "t": ["℃"], "rh": ["%"], "u": ["m/s"], "v": ["m/s"] } },
+  "surfacePressure": ["hPa，可选"],
+  "format": "annotations"
+}
+```
+
+## 作为库使用
+
+```ts
+import { analyze } from './src/lib/synoptic/analyze';
+
+const { lines, centers } = analyze({
+  lats, lons,                         // 等间距，不粗于 1.5°
+  levels: {
+    '500': { z, u, v },               // 槽线
+    '850': { z, t, rh, u, v },        // 切变线、锋区
+    surface: { z: mslp, u: u10, v: v10 },
+  },
+  surfacePressure,
+});
+```
+
+各数组按“先纬度后经度”排列，缺测为 `NaN`。锋线朝向约定：沿点序行进，左侧为符号一侧，与 Micaps-system 的绘制函数一致。
+
+## MICAPS 第 14 类编码
+
+MICAPS 数据格式说明中 `4 = 静止锋、5 = 锢囚锋`，Micaps-system 的 `micapsFormat.ts` 写成了相反的 `4 = 锢囚锋、5 = 准静止锋`。因此导出分两种：
+
+- **Micaps-system 编码**（`diamond14`）：给 Micaps-system 导入。
+- **标准编码**（`diamond14-standard`）：给 MICAPS 和其他软件使用。标准编码没有切变线、辐合线，以槽线加文字标注表示。
+
+## 测试
 
 ```bash
-GIT_ASKPASS=/path/to/askpass.sh git push -u origin main
+npx tsx --test tests/*.test.ts      # 26 项，离线
+npx tsx scripts/verify/verify.ts wpc limit=10   # 与人工分析对比，需联网，另有 jma、cma
 ```
+
+GRIB2 解码结果已与 ECMWF eccodes 逐点核对，4 个场完全一致。
+
+## 目录
+
+| 路径 | 内容 |
+| --- | --- |
+| `src/lib/synoptic/` | 识别算法 |
+| `src/lib/gfs/` | GFS 下载与 GRIB2 解码 |
+| `src/lib/micaps/` | MICAPS 4、11、14 类读写，与 Micaps-system 的数据转换 |
+| `src/lib/chart/` | 投影、天气符号、底图 |
+| `src/components/`、`src/app/` | 工作台与接口 |
+| `integration/` | Micaps-system 补丁与安装脚本 |
+| `scripts/verify/` | 与人工分析对比的检验脚本 |
+
+## 资料与底图
+
+- GFS：美国 NOAA 公开资料。检验所用的人工分析取自中央气象台、日本气象厅和美国 WPC 的公开产品，仓库只含时次清单，不含图片和提取结果。
+- 海岸线：Natural Earth（公有领域）。中国国界、省界：阿里云 DataV.GeoAtlas。用 `python3 scripts/build-basemap.py` 可重新生成。
+- 底图没有审图号，仅供内部分析。公开发布地图须改用带审图号的标准地图。
+- 识别结果供预报员参考，不替代官方预报预警。

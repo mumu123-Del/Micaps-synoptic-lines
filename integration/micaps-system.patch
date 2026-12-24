@@ -1,0 +1,186 @@
+diff --git a/src/app/api/live/lines/route.ts b/src/app/api/live/lines/route.ts
+new file mode 100644
+index 0000000..863eaf9
+--- /dev/null
++++ b/src/app/api/live/lines/route.ts
+@@ -0,0 +1,61 @@
++import { z } from 'zod';
++import { latestCycle, loadGfs } from '@/lib/gfs/source';
++import { withTwoTierCache } from '@/lib/liveWeatherServer';
++import { toAnnotations, type Annotation } from '@/lib/micaps/adapter';
++import { monitoringGrid } from '@/lib/monitoringRegion';
++import { analyze } from '@/lib/synoptic/analyze';
++import type { LineKind } from '@/lib/synoptic/types';
++
++export const dynamic = 'force-dynamic';
++export const maxDuration = 60;
++
++const HOUR = 3600_000;
++const KINDS: LineKind[] = ['trough', 'shear-line', 'convergence-line', 'cold-front', 'warm-front', 'stationary-front', 'occluded-front'];
++
++const querySchema = z.object({
++  region: z.string().regex(/^(?:east-asia|[0-8]-(?:[0-9]|1[01]))$/).default('east-asia'),
++  /** 预报对象时间（世界时），如 2026-12-23T12:00。 */
++  valid: z.string().regex(/^\d{4}-\d{2}-\d{2}T\d{2}:00/),
++});
++
++interface LinesPayload {
++  cycle: string;
++  hour: number;
++  annotations: Annotation[];
++  fetchedAt: string;
++  expiresAt: string;
++  cached: boolean;
++}
++
++/**
++ * 选能覆盖该时间的最新起报时次；早于最新起报的，取其前最近一次起报。
++ * GFS 0.5° 每 3 小时一个时次，而实时网格从当前整点起算，故取最近的时次，相差不超过 1 小时。
++ */
++async function pickCycle(time: number): Promise<{ cycle: string; hour: number }> {
++  const valid = Math.round(time / (3 * HOUR)) * 3 * HOUR;
++  const latest = await latestCycle();
++  const at = Date.UTC(+latest.slice(0, 4), +latest.slice(4, 6) - 1, +latest.slice(6, 8), +latest.slice(8, 10));
++  const start = valid >= at ? at : Math.floor(valid / (6 * HOUR)) * 6 * HOUR;
++  return { cycle: new Date(start).toISOString().replace(/[-T:]/g, '').slice(0, 10), hour: (valid - start) / HOUR };
++}
++
++/** 实时网格为 4°×6°，分辨不出锋区；此处另取 GFS 0.5° 做客观分析，结果入两级缓存。 */
++export async function GET(request: Request) {
++  const parsed = querySchema.safeParse(Object.fromEntries(new URL(request.url).searchParams));
++  if (!parsed.success) return Response.json({ error: '无效的查询参数' }, { status: 400 });
++  const { region, valid } = parsed.data;
++  try {
++    const { cycle, hour } = await pickCycle(Date.parse(`${valid.slice(0, 16)}Z`));
++    const data = await withTwoTierCache<LinesPayload>(`live:lines:v2:${region}:${cycle}:${hour}`, 'noaa-gfs-0p50', 6 * HOUR, false, async (fetchedAt, expiresAt) => {
++      const { lats, lons } = monitoringGrid(region);
++      const clip = { south: lats[0], north: lats[lats.length - 1], west: lons[0], east: lons[lons.length - 1] };
++      const domain = { south: Math.max(-85, clip.south - 4), north: Math.min(85, clip.north + 4), west: clip.west - 4, east: clip.east + 4 };
++      const { lines } = analyze(await loadGfs({ cycle, hour, region: domain }), { kinds: KINDS, clip });
++      return { cycle, hour, annotations: toAnnotations(lines, fetchedAt), fetchedAt, expiresAt, cached: false };
++    });
++    return Response.json(data, { headers: { 'Cache-Control': 'no-store' } });
++  } catch (err) {
++    console.error('GET /api/live/lines error:', err);
++    return Response.json({ error: err instanceof Error ? err.message : '客观分析失败' }, { status: 502 });
++  }
++}
+diff --git a/src/components/MicapsWorkstation.tsx b/src/components/MicapsWorkstation.tsx
+index ca2e5ae..2956eea 100644
+--- a/src/components/MicapsWorkstation.tsx
++++ b/src/components/MicapsWorkstation.tsx
+@@ -54,6 +54,7 @@ import { LIVE_REFRESH, useLivePoll } from '@/lib/liveRefresh';
+ import { useBaseWeather } from './useBaseWeather';
+ import type { BaseWeatherOptions } from '@/lib/workstationFields';
+ import { monitoringRegion, wrapLongitude } from '@/lib/monitoringRegion';
++import { useAutoLines } from './useAutoLines';
+ import { downloadCsv, gridToRows, stationsToRows } from '@/lib/exportUtils';
+ import { SEED_STATIONS } from '@/db/seedData';
+ import type {
+@@ -550,6 +551,8 @@ export default function MicapsWorkstation({ webMode = false }: { webMode?: boole
+   const validTimeIso = liveTimes[liveTimeIdx] ?? null;
+   const baseWeatherData = useBaseWeather({...baseWeather, field:'none'}, weatherCenter, model, pressureLevel, validTimeIso, dataMode === 'live');
+   const effectiveMode: DataMode = dataMode;
++  // 客观分析线取自 GFS，只在主窗显示同一模式时绘制
++  const autoLines = useAutoLines(dataMode === 'live' && model === 'OBS' && Boolean(layers['auto-fronts']?.visible), gridRegion, validTimeIso, pressureLevel);
+ 
+   const activeLiveGrid = useMemo(
+     () => patchLiveGridWithEdits(rawActiveLiveGrid, gridOverrides, effectiveMode, liveTimeIdx),
+@@ -1842,6 +1845,7 @@ export default function MicapsWorkstation({ webMode = false }: { webMode?: boole
+               liveSurfaceGrapes={liveSurfaceGrapes}
+               liveOverlayWindGrid={liveOverlayWindGrid}
+               liveTimeIdx={liveTimeIdx}
++              autoLines={autoLines}
+               liveRadarTileUrl={liveRadarTileUrl}
+               baseWeather={baseWeather}
+               baseWeatherData={baseWeatherData}
+diff --git a/src/components/WeatherMap.tsx b/src/components/WeatherMap.tsx
+index 40c3f3d..6063de8 100644
+--- a/src/components/WeatherMap.tsx
++++ b/src/components/WeatherMap.tsx
+@@ -96,6 +96,7 @@ interface WeatherMapProps {
+   liveSurfaceGrapes?: LiveGridPayload | null;
+   liveOverlayWindGrid?: LiveGridPayload | null;
+   liveTimeIdx?: number;
++  autoLines?: SynopticAnnotation[];
+   liveRadarTileUrl?: string | null;
+   baseWeather?: BaseWeatherOptions;
+   baseWeatherData?: ReturnType<typeof useBaseWeather>;
+@@ -284,6 +285,7 @@ export default function WeatherMap(props: WeatherMapProps) {
+       liveSurfaceGrapes: cur.liveSurfaceGrapes ?? null,
+       liveOverlayWindGrid: cur.liveOverlayWindGrid ?? null,
+       liveTimeIdx: cur.liveTimeIdx ?? 0,
++      autoLines: cur.autoLines,
+       hasLiveRadarTiles: Boolean(cur.liveRadarTileUrl),
+       styleConfig: cur.styleConfig,
+       paintWeatherLayer:paintWeather,
+@@ -809,6 +811,7 @@ export default function WeatherMap(props: WeatherMapProps) {
+     props.liveSurfaceGrapes,
+     props.liveOverlayWindGrid,
+     props.liveTimeIdx,
++    props.autoLines,
+     props.liveRadarTileUrl,
+     props.baseWeather,
+     props.baseWeatherData,
+diff --git a/src/components/useAutoLines.ts b/src/components/useAutoLines.ts
+new file mode 100644
+index 0000000..8fe9fa2
+--- /dev/null
++++ b/src/components/useAutoLines.ts
+@@ -0,0 +1,27 @@
++'use client';
++
++import { useEffect, useMemo, useState } from 'react';
++import type { PressureLevel, SynopticAnnotation } from '@/lib/types';
++
++const NONE: SynopticAnnotation[] = [];
++
++/** 实时模式的客观分析线。一次取回各层结果，切换层次时不重复请求。 */
++export function useAutoLines(enabled: boolean, region: string, validTimeIso: string | null, level: PressureLevel): SynopticAnnotation[] {
++  const [state, setState] = useState<{ query: string; lines: SynopticAnnotation[] } | null>(null);
++  const query = enabled && validTimeIso ? `region=${region}&valid=${encodeURIComponent(validTimeIso)}` : '';
++  useEffect(() => {
++    if (!query) return;
++    const ctrl = new AbortController();
++    fetch(`/api/live/lines?${query}`, { cache: 'no-store', signal: ctrl.signal })
++      .then(async (res) => {
++        const body = await res.json();
++        if (!res.ok) throw new Error(body.error);
++        setState({ query, lines: body.annotations });
++      })
++      .catch((err) => {
++        if (!ctrl.signal.aborted) console.warn('客观分析线读取失败：', err);
++      });
++    return () => ctrl.abort();
++  }, [query]);
++  return useMemo(() => (state && state.query === query ? state.lines.filter((l) => l.level === level) : NONE), [state, query, level]);
++}
+diff --git a/src/lib/mapRenderer.ts b/src/lib/mapRenderer.ts
+index 86df79f..2bad2e2 100644
+--- a/src/lib/mapRenderer.ts
++++ b/src/lib/mapRenderer.ts
+@@ -1070,6 +1070,8 @@ export interface RenderSceneParams {
+   liveSurfaceGrapes?: LiveGridPayload | null;
+   liveOverlayWindGrid?: LiveGridPayload | null;
+   liveTimeIdx?: number;
++  /** 实时模式的客观分析线，已按当前层次过滤。 */
++  autoLines?: SynopticAnnotation[];
+   hasLiveRadarTiles?: boolean;
+   styleConfig?: RenderStyleConfig;
+   layerOrder?: string[];
+@@ -1730,9 +1732,12 @@ export function renderWeatherScene(p: RenderSceneParams) {
+     }
+   }
+ 
+-  // 11. Objective auto-detected fronts / upper-air troughs & ridges (demo exercise cyclone only)
+-  if (isOn('auto-fronts') && p.dataMode !== 'live') {
+-    const sys = getAutoSynopticSystems(hour, level, model);
++  // 11. Objective auto-detected fronts / troughs / shear lines (live: rule-based analysis of GFS 0.5°; demo: exercise cyclone)
++  if (isOn('auto-fronts')) {
++    const sys: Pick<SynopticAnnotation, 'kind' | 'points' | 'label'>[] =
++      p.dataMode === 'live'
++        ? (p.autoLines ?? []).map((l) => ({ ...l, label: l.kind.endsWith('-front') ? undefined : l.label }))
++        : getAutoSynopticSystems(hour, level, model);
+     ctx.save();
+     ctx.globalAlpha = alpha('auto-fronts');
+     for (const f of sys) {
