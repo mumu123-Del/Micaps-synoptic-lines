@@ -12,6 +12,14 @@
 
 算法、检验结果和局限见 [docs/ALGORITHM.md](docs/ALGORITHM.md)。**使用前请先看“已知局限”**：以中央气象台的人工分析为准，700、850 hPa 的槽线和切变线能找到一半左右，地面锋线能找到 44%，画出的线也有相当一部分对不上。结果是初稿，需要预报员核对。
 
+## 发布到另一个仓库
+
+```bash
+bash scripts/publish.sh https://github.com/<账号>/<新仓库>.git main
+```
+
+目标仓库须先建好，凭据由 git 提示输入。
+
 ## 运行
 
 需要 Node.js 22 以上和 PostgreSQL 16，并能访问 `noaa-gfs-bdp-pds.s3.amazonaws.com`（备用 `nomads.ncep.noaa.gov`，仅近 10 天）。
