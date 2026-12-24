@@ -1,4 +1,24 @@
-node_modules
-dist
-.DS_Store
+# dependencies
+node_modules/
+
+# build output
+dist/
+dist-ssr/
 *.local
+
+# logs & scratch
+*.log
+npm-debug.log*
+scripts/out/
+
+# editor & OS
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.DS_Store
+Thumbs.db
+
+# environment / secrets (never commit tokens)
+.env
+.env.*
+!.env.example
